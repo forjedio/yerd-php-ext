@@ -45,6 +45,28 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Current wall-clock time as epoch microseconds (saturating, never panics).
+#[must_use]
+pub fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Protocol marker carried by every trace-mode frame (`v`).
+pub const PROTOCOL_V: u32 = 2;
+
+/// The trace-mode (protocol 2) envelope additions. Absent in legacy mode, so a
+/// legacy frame serializes byte-for-byte as it always has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trace {
+    /// Per-request sequence number (1-based), assigned at build time.
+    pub seq: u64,
+    /// Microseconds from RINIT to the start of the event.
+    pub t_us: u64,
+}
+
 #[derive(Serialize)]
 struct Frame<'a> {
     category: &'a str,
@@ -52,33 +74,49 @@ struct Frame<'a> {
     site: &'a str,
     request_id: &'a str,
     payload: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    t_us: Option<u64>,
 }
 
-/// Build the newline-terminated JSON line for one frame.
+/// Build the newline-terminated JSON line for one legacy (protocol 1) frame.
+#[must_use]
+pub fn build_line(category: &str, ts: u64, site: &str, request_id: &str, payload: Value) -> String {
+    build_line_with(category, ts, site, request_id, payload, None)
+}
+
+/// Build the newline-terminated JSON line for one frame, with the trace-mode
+/// envelope keys (`v`, `seq`, `t_us`) when `trace` is `Some`.
 ///
 /// If the encoded line exceeds [`MAX_LINE`], the payload is replaced with a
 /// minimal marker so Yerd still receives a valid, in-budget line.
 #[must_use]
-pub fn build_line(category: &str, ts: u64, site: &str, request_id: &str, payload: Value) -> String {
-    let frame = Frame {
+pub fn build_line_with(
+    category: &str,
+    ts: u64,
+    site: &str,
+    request_id: &str,
+    payload: Value,
+    trace: Option<Trace>,
+) -> String {
+    let frame = |payload| Frame {
         category,
         ts,
         site,
         request_id,
-        payload: &payload,
+        payload,
+        v: trace.map(|_| PROTOCOL_V),
+        seq: trace.map(|t| t.seq),
+        t_us: trace.map(|t| t.t_us),
     };
-    let mut line = serde_json::to_string(&frame).unwrap_or_default();
+    let mut line = serde_json::to_string(&frame(&payload)).unwrap_or_default();
 
     if line.len() + 1 > MAX_LINE {
         let marker = serde_json::json!({ "truncated": true });
-        let fallback = Frame {
-            category,
-            ts,
-            site,
-            request_id,
-            payload: &marker,
-        };
-        line = serde_json::to_string(&fallback).unwrap_or_default();
+        line = serde_json::to_string(&frame(&marker)).unwrap_or_default();
     }
 
     line.push('\n');
@@ -139,5 +177,56 @@ mod tests {
         assert!(line.len() <= MAX_LINE);
         let parsed: Value = serde_json::from_str(line.trim_end()).unwrap();
         assert_eq!(parsed["payload"]["truncated"], true);
+    }
+
+    #[test]
+    fn legacy_line_is_byte_identical_to_protocol_1_shape() {
+        // Golden: the exact bytes protocol 1 has always produced (no v/seq/t_us).
+        let line = build_line(
+            "dump",
+            1_700_000_000_000,
+            "blog.test",
+            "abc",
+            serde_json::json!({"value_text": "hi"}),
+        );
+        assert_eq!(
+            line,
+            "{\"category\":\"dump\",\"ts\":1700000000000,\"site\":\"blog.test\",\"request_id\":\"abc\",\"payload\":{\"value_text\":\"hi\"}}\n"
+        );
+    }
+
+    #[test]
+    fn trace_line_appends_envelope_keys() {
+        let line = build_line_with(
+            "query",
+            5,
+            "blog",
+            "0123456789abcdef0123456789abcdef",
+            serde_json::json!({"sql": "select 1"}),
+            Some(Trace { seq: 3, t_us: 1234 }),
+        );
+        assert_eq!(
+            line,
+            "{\"category\":\"query\",\"ts\":5,\"site\":\"blog\",\"request_id\":\"0123456789abcdef0123456789abcdef\",\"payload\":{\"sql\":\"select 1\"},\"v\":2,\"seq\":3,\"t_us\":1234}\n"
+        );
+    }
+
+    #[test]
+    fn trace_line_keeps_envelope_when_truncated() {
+        let huge = "\"".repeat(MAX_LINE);
+        let line = build_line_with(
+            "dump",
+            1,
+            "s",
+            "r",
+            serde_json::json!({ "value_html": huge }),
+            Some(Trace { seq: 7, t_us: 9 }),
+        );
+        assert!(line.len() <= MAX_LINE);
+        let parsed: Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed["payload"]["truncated"], true);
+        assert_eq!(parsed["v"], 2);
+        assert_eq!(parsed["seq"], 7);
+        assert_eq!(parsed["t_us"], 9);
     }
 }

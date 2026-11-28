@@ -61,6 +61,8 @@ struct Bind {
 /// A read whose row count isn't known until its rows are fetched.
 struct Pending {
     ts: u64,
+    /// Execute start (drives the trace-mode `t_us`).
+    started: Instant,
     sql: String,
     sql_full: String,
     bindings: Vec<Value>,
@@ -127,9 +129,9 @@ pub fn on_end(ex: &ExecuteData, kind: QueryKind, retval: Option<&Zval>) {
         _ => {}
     }
 
-    let time_ms = STARTS
-        .with(|s| s.borrow_mut().pop())
-        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let started = STARTS.with(|s| s.borrow_mut().pop());
+    let time_ms = started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let started = started.unwrap_or_else(Instant::now);
     let (file, line) = caller_location(ex);
     let ts = now_ms();
 
@@ -140,7 +142,7 @@ pub fn on_end(ex: &ExecuteData, kind: QueryKind, retval: Option<&Zval>) {
                 return;
             };
             let rows = retval.and_then(|z| z.dereference().long());
-            emit_query(ts, &sql, &sql, &[], rows, time_ms, file, line);
+            emit_query(ts, started, &sql, &sql, &[], rows, time_ms, file, line);
         }
         QueryKind::PdoQuery => {
             // Returns a statement; usually a read → defer to its fetch.
@@ -148,7 +150,7 @@ pub fn on_end(ex: &ExecuteData, kind: QueryKind, retval: Option<&Zval>) {
                 return;
             };
             let stmt = retval.and_then(|z| z.dereference().object());
-            defer_or_emit(stmt, ts, sql, Vec::new(), time_ms, file, line);
+            defer_or_emit(stmt, ts, started, sql, Vec::new(), time_ms, file, line);
         }
         QueryKind::StmtExecute => {
             let Some(stmt) = ex.This.object() else { return };
@@ -175,6 +177,7 @@ pub fn on_end(ex: &ExecuteData, kind: QueryKind, retval: Option<&Zval>) {
                         handle,
                         Pending {
                             ts,
+                            started,
                             sql,
                             sql_full,
                             bindings,
@@ -187,7 +190,9 @@ pub fn on_end(ex: &ExecuteData, kind: QueryKind, retval: Option<&Zval>) {
                 });
             } else {
                 let rows = call_row_count(stmt);
-                emit_query(ts, &sql, &sql_full, &bindings, rows, time_ms, file, line);
+                emit_query(
+                    ts, started, &sql, &sql_full, &bindings, rows, time_ms, file, line,
+                );
             }
         }
         // BindValue/FetchAll returned early above.
@@ -209,6 +214,7 @@ fn on_fetchall(ex: &ExecuteData, retval: Option<&Zval>) {
         .or(p.fallback_rows);
     emit_query(
         p.ts,
+        p.started,
         &p.sql,
         &p.sql_full,
         &p.bindings,
@@ -225,6 +231,7 @@ pub fn flush() {
     for p in pending {
         emit_query(
             p.ts,
+            p.started,
             &p.sql,
             &p.sql_full,
             &p.bindings,
@@ -237,9 +244,11 @@ pub fn flush() {
 }
 
 /// Store a read as pending (keyed by its statement), or emit now if no statement.
+#[allow(clippy::too_many_arguments)]
 fn defer_or_emit(
     stmt: Option<&ZendObject>,
     ts: u64,
+    started: Instant,
     sql: String,
     bindings: Vec<Value>,
     time_ms: f64,
@@ -255,6 +264,7 @@ fn defer_or_emit(
                     object_handle(s),
                     Pending {
                         ts,
+                        started,
                         sql,
                         sql_full,
                         bindings,
@@ -266,13 +276,16 @@ fn defer_or_emit(
                 );
             });
         }
-        None => emit_query(ts, &sql, &sql_full, &bindings, None, time_ms, file, line),
+        None => emit_query(
+            ts, started, &sql, &sql_full, &bindings, None, time_ms, file, line,
+        ),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_query(
     ts: u64,
+    started: Instant,
     sql: &str,
     sql_full: &str,
     bindings: &[Value],
@@ -284,7 +297,7 @@ fn emit_query(
     let sql = truncate(sql, FIELD_CAP);
     let sql_full = truncate(sql_full, FIELD_CAP);
     let bindings = bindings.to_vec();
-    request::emit_at(Feature::Queries, "query", ts, move || {
+    request::emit_at(Feature::Queries, "query", ts, started, move || {
         serde_json::json!({
             "sql": sql,
             "sql_full": sql_full,

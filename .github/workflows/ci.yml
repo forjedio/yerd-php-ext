@@ -87,6 +87,18 @@ jobs:
           cp target/debug/libyerd_dump.so /tmp/yerd_dump.so
           EXT_SO=/tmp/yerd_dump.so PHP=$(which php) PORT=2304 bash tests/integration/smoke.sh
 
+      - name: Trace-mode smoke (protocol 2, real php-fpm)
+        # YERD_TRACE_* are FastCGI params, so trace mode is exercised through
+        # php-fpm with a built-in FastCGI client (tests/integration/trace_smoke.py).
+        run: |
+          FPM="$(command -v php-fpm${{ matrix.php }} || command -v php-fpm || ls /usr/sbin/php-fpm${{ matrix.php }} 2>/dev/null || true)"
+          if [ -z "$FPM" ]; then
+            sudo apt-get install -y "php${{ matrix.php }}-fpm"
+            FPM="/usr/sbin/php-fpm${{ matrix.php }}"
+          fi
+          "$FPM" -v
+          EXT_SO=/tmp/yerd_dump.so PHP_FPM="$FPM" PORT=23500 python3 tests/integration/trace_smoke.py
+
   # Independent of the Rust crate above: build the upstream pcov C extension from
   # its pinned source and assert it loads, so a pcov toolchain/version break is
   # caught on PRs rather than only when cutting a release. Covers the floor (8.2)

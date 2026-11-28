@@ -1,7 +1,8 @@
 //! The single fcall observer. `should_observe` filters by **symbol identity
 //! only** (cached per function definition by the engine), and the per-request
 //! `enabled`/feature gate is applied later in `begin`/`end` — so toggling a
-//! feature via `state.json` takes effect without an FPM restart.
+//! feature via `state.json` (legacy) or `YERD_TRACE_FEATURES` (trace mode) takes
+//! effect without an FPM restart.
 
 use crate::observers::{dumps, events, http, queries};
 use crate::panic::guard;
@@ -87,11 +88,13 @@ impl FcallObserver for YerdObserver {
                     }
                 }
                 Sym::Dispatch => {
-                    // Cheap gate: any of the dispatcher-backed categories on.
+                    // Cheap gate: any of the dispatcher-backed categories on,
+                    // or a trace-mode request (always wants `RouteMatched`).
                     if request::active(Feature::Jobs)
                         || request::active(Feature::Cache)
                         || request::active(Feature::Logs)
                         || request::active(Feature::Views)
+                        || request::wants_route()
                     {
                         events::on_dispatch(ex);
                     }

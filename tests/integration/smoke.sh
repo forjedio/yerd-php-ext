@@ -51,9 +51,13 @@ load_check() {
 echo "==> [1/4] extension loads (extension_loaded via php -r)"
 load_check || fail "extension_loaded(\"yerd-dump\") false after retries"
 
-echo "==> [2/4] INI directive registered and -d value visible"
+echo "==> [2/4] INI directives registered and -d values visible"
 got="$($PHP "${PHP_FLAGS[@]}" -r 'echo ini_get("yerd_dump.state_path");')"
 [ "$got" = "$STATE" ] || fail "state_path not visible (got '$got')"
+got="$($PHP "${PHP_FLAGS[@]}" -r 'echo ini_get("yerd_dump.protocol");')"
+[ "$got" = "1" ] || fail "protocol default should be 1 (got '$got')"
+got="$($PHP "${PHP_FLAGS[@]}" -d yerd_dump.protocol=2 -r 'echo ini_get("yerd_dump.protocol");')"
+[ "$got" = "2" ] || fail "protocol -d value not visible (got '$got')"
 
 echo "==> [3/4] all categories stream to the sink"
 cat > "$STATE" <<JSON
@@ -95,9 +99,11 @@ for line in open(sys.argv[1]):
     cats[d["category"]] = cats.get(d["category"], 0) + 1
     if d["category"] == "log":
         log_payload = d["payload"]
-    # Contract: every frame has the required envelope keys.
-    for k in ("category", "ts", "site", "request_id", "payload"):
-        assert k in d, f"frame missing key {k}: {d}"
+    # Contract (legacy golden): exactly the protocol-1 envelope, in order —
+    # no trace-mode keys (v/seq/t_us) when yerd_dump.protocol is absent.
+    assert list(d) == ["category", "ts", "site", "request_id", "payload"], f"legacy envelope changed: {d}"
+    if d["category"] == "request":
+        assert sorted(d["payload"]) == ["duration_ms", "ip", "method", "status", "uri"], f"legacy summary changed: {d}"
 print("  captured:", cats)
 expected = {"dump", "query", "job", "cache", "log", "view", "request", "http"}
 missing = expected - set(cats)
@@ -120,6 +126,30 @@ if not ok:
     print("SMOKE FAIL: log context", log_payload, file=sys.stderr)
     sys.exit(1)
 PY
+
+# An invalid protocol value falls back to legacy (state.json is still honoured).
+python3 "$HERE/sink.py" "$PORT" "$FRAMES" 3 &
+SINK=$!
+for _ in $(seq 1 50); do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then exec 3>&- 3<&-; break; fi
+  sleep 0.1
+done
+$PHP "${PHP_FLAGS[@]}" -d yerd_dump.protocol=garbage "$FIXTURE" >/dev/null 2>&1 || fail "invalid protocol run errored"
+wait "$SINK" 2>/dev/null || true
+grep -q '"category":"request"' "$FRAMES" || fail "invalid protocol did not fall back to legacy"
+! grep -q '"v":2' "$FRAMES" || fail "invalid protocol produced trace frames"
+
+# Trace mode (protocol 2) ignores the enabled state.json; the CLI SAPI has no
+# FastCGI params, so nothing is tagged and nothing may be sent.
+python3 "$HERE/sink.py" "$PORT" "$FRAMES" 3 &
+SINK=$!
+for _ in $(seq 1 50); do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then exec 3>&- 3<&-; break; fi
+  sleep 0.1
+done
+$PHP "${PHP_FLAGS[@]}" -d yerd_dump.protocol=2 "$FIXTURE" >/dev/null 2>&1 || fail "trace-mode run errored"
+wait "$SINK" 2>/dev/null || true
+[ ! -s "$FRAMES" ] || fail "trace mode without YERD_TRACE_ID emitted frames: $(head -c 300 "$FRAMES")"
 
 echo "==> [4/4] negative paths degrade silently (no sink running)"
 # Server down: app must still complete quickly and cleanly.

@@ -16,7 +16,9 @@ use ext_php_rs::convert::IntoZvalDyn;
 use ext_php_rs::types::Zval;
 use ext_php_rs::zend::{ExecuteData, Function};
 
-use crate::frame::{truncate, FIELD_CAP};
+use std::time::{Duration, Instant};
+
+use crate::frame::{now_ms, truncate, FIELD_CAP};
 use crate::request::{self, Feature};
 use crate::zend_util::{arg, caller_location};
 
@@ -52,8 +54,14 @@ pub fn on_curl_exec_end(ex: &ExecuteData) {
         .to_owned();
     let url = truncate(&url, FIELD_CAP);
     let (file, line) = caller_location(ex);
+    // The event started `total_time` before now (trace-mode `t_us`).
+    let now = Instant::now();
+    let started = Duration::try_from_secs_f64(duration_ms / 1000.0)
+        .ok()
+        .and_then(|d| now.checked_sub(d))
+        .unwrap_or(now);
 
-    request::emit(Feature::Http, "http", move || {
+    request::emit_at(Feature::Http, "http", now_ms(), started, move || {
         serde_json::json!({
             "method": method,
             "url": url,

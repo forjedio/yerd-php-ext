@@ -5,13 +5,14 @@
 //! observer singleton itself stays trivially `Send + Sync`.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::Value;
 
-use crate::config::{Features, State};
+use crate::config::{self, Armed, Features, State};
 use crate::frame;
 use crate::transport::Conn;
 
@@ -44,17 +45,87 @@ impl Features {
     }
 }
 
+/// Trace-mode (protocol >= 2) per-request bookkeeping.
+struct TraceCtx {
+    /// Wall-clock epoch µs at RINIT (`start_us`).
+    start_us: u64,
+    /// Last assigned frame sequence number (0 = none built yet).
+    seq: u64,
+    /// Frames built whose write did not succeed.
+    unsent: u64,
+    /// This worker's request count at RINIT, including this one.
+    worker_requests: u64,
+    /// `RouteMatched` route, if one fired this request.
+    route: Option<RouteInfo>,
+}
+
+/// The matched Laravel route (`route` in the trace-mode summary).
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteInfo {
+    pub uri: String,
+    pub name: Option<String>,
+    pub action: String,
+}
+
 struct RequestCtx {
     request_id: String,
     site: String,
-    state: State,
+    port: u16,
+    features: Features,
     conn: Conn,
+    /// Monotonic RINIT instant (all `t_us` / durations are relative to this).
     started: Instant,
+    /// `Some` in trace mode; `None` in legacy mode (frames stay byte-identical).
+    trace: Option<TraceCtx>,
+}
+
+impl RequestCtx {
+    /// Build one frame line, assigning `seq`/`t_us` in trace mode.
+    fn build(&mut self, category: &str, ts: u64, event_start: Instant, payload: Value) -> String {
+        let trace = self.trace.as_mut().map(|t| {
+            t.seq += 1;
+            frame::Trace {
+                seq: t.seq,
+                t_us: micros(event_start.saturating_duration_since(self.started)),
+            }
+        });
+        frame::build_line_with(category, ts, &self.site, &self.request_id, payload, trace)
+    }
+
+    /// Send a built line, counting it as unsent in trace mode if the write fails.
+    fn send(&mut self, line: &str) {
+        let sent = self.conn.send(self.port, line);
+        if let (false, Some(t)) = (sent, self.trace.as_mut()) {
+            t.unsent += 1;
+        }
+    }
 }
 
 thread_local! {
-    /// `Some` for an active, enabled request; `None` on the disabled fast path.
+    /// `Some` for an armed request; `None` on the disabled/untagged fast path.
     static CTX: RefCell<Option<RequestCtx>> = const { RefCell::new(None) };
+}
+
+/// Requests this worker process has started (every request, either mode,
+/// traced or not). Process-global: never reset, so `1` marks a cold start.
+static WORKER_REQUESTS: AtomicU64 = AtomicU64::new(0);
+/// The pid [`WORKER_REQUESTS`] belongs to. A forked child inherits the
+/// parent's counter (e.g. after `opcache.preload` ran a request startup in the
+/// FPM master), so a pid change resets the count to zero first.
+static COUNTER_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Count this request for the current process; returns the count including it.
+/// NTS: one request at a time per process, so the swap/store pair can't race.
+fn count_worker_request() -> u64 {
+    let pid = std::process::id();
+    if COUNTER_PID.swap(pid, Ordering::Relaxed) != pid {
+        WORKER_REQUESTS.store(0, Ordering::Relaxed);
+    }
+    WORKER_REQUESTS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn micros(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Generate a request id: a per-process random seed + a monotonic counter,
@@ -91,14 +162,87 @@ fn read_site() -> String {
     String::new()
 }
 
-/// RINIT: load `state.json`; if enabled, arm the request. Cheap no-op when off.
+/// Look up a FastCGI param through the SAPI's `getenv` hook.
+///
+/// Under FPM this is `fcgi_getenv`: a hash lookup returning a pointer into the
+/// request's param table — no allocation unless the param is present (then one
+/// owned copy). SAPIs without the hook (e.g. CLI) report every param absent.
+fn sapi_param(name: &str) -> Option<String> {
+    // NUL-terminated copies of the names we look up (the hook takes a length,
+    // but php-cgi's non-FastCGI path falls back to libc `getenv(name)`).
+    let cname: &[u8] = match name {
+        config::PARAM_TRACE_ID => b"YERD_TRACE_ID\0",
+        config::PARAM_TRACE_PORT => b"YERD_TRACE_PORT\0",
+        config::PARAM_TRACE_SITE => b"YERD_TRACE_SITE\0",
+        config::PARAM_TRACE_FEATURES => b"YERD_TRACE_FEATURES\0",
+        "HTTP_HOST" => b"HTTP_HOST\0",
+        "SERVER_NAME" => b"SERVER_NAME\0",
+        _ => return None,
+    };
+    // SAFETY: `ext_php_rs_sapi_module` returns `&sapi_module`, valid for the
+    // process lifetime; we only read its `getenv` fn pointer. The hook receives
+    // a NUL-terminated name plus its length (excluding the NUL) and returns
+    // either NULL or a NUL-terminated string owned by the SAPI, which we copy
+    // out immediately and never free.
+    unsafe {
+        let sapi = ext_php_rs::ffi::ext_php_rs_sapi_module();
+        if sapi.is_null() {
+            return None;
+        }
+        let getenv = (*sapi).getenv?;
+        let value = getenv(cname.as_ptr().cast(), cname.len() - 1);
+        if value.is_null() {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr(value)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
+/// RINIT: count the request, then arm it.
+///
+/// * Legacy (protocol 1): load `state.json`; if enabled, arm with a generated id.
+/// * Trace (protocol >= 2): never read `state.json`; arm only if Yerd's proxy
+///   tagged the request with `YERD_TRACE_ID` (one param lookup when untagged).
 pub fn on_rinit() {
-    let ctx = State::load().map(|state| RequestCtx {
-        request_id: new_request_id(),
-        site: read_site(),
-        state,
-        conn: Conn::Idle,
-        started: Instant::now(),
+    let worker_requests = count_worker_request();
+    let ctx = config::plan_request(config::trace_mode(), sapi_param, State::load).map(|armed| {
+        let started = Instant::now();
+        match armed {
+            Armed::Legacy(state) => RequestCtx {
+                request_id: new_request_id(),
+                site: read_site(),
+                port: state.port,
+                features: state.features,
+                conn: Conn::Idle,
+                started,
+                trace: None,
+            },
+            Armed::Trace(params) => RequestCtx {
+                request_id: params.id,
+                // `$_SERVER` is not yet populated at RINIT under FPM, so the
+                // fallback reads the host straight from the FastCGI params.
+                site: params
+                    .site
+                    .or_else(|| sapi_param("HTTP_HOST").filter(|s| !s.is_empty()))
+                    .or_else(|| sapi_param("SERVER_NAME").filter(|s| !s.is_empty()))
+                    .unwrap_or_else(read_site),
+                port: params.port,
+                features: params.features,
+                conn: Conn::Idle,
+                started,
+                trace: Some(TraceCtx {
+                    start_us: frame::now_us(),
+                    seq: 0,
+                    unsent: 0,
+                    route: None,
+                    worker_requests,
+                }),
+            },
+        }
     });
     CTX.with(|c| *c.borrow_mut() = ctx);
 }
@@ -117,8 +261,24 @@ pub fn active(feature: Feature) -> bool {
     CTX.with(|c| {
         c.borrow()
             .as_ref()
-            .is_some_and(|ctx| ctx.state.features.allows(feature))
+            .is_some_and(|ctx| ctx.features.allows(feature))
     })
+}
+
+/// Whether this request wants the matched route (trace mode, always — the
+/// summary carries it whatever the features say).
+#[must_use]
+pub fn wants_route() -> bool {
+    CTX.with(|c| c.borrow().as_ref().is_some_and(|ctx| ctx.trace.is_some()))
+}
+
+/// Record the matched route for the trace-mode summary (last match wins).
+pub fn set_route(route: RouteInfo) {
+    CTX.with(|c| {
+        if let Some(t) = c.borrow_mut().as_mut().and_then(|ctx| ctx.trace.as_mut()) {
+            t.route = Some(route);
+        }
+    });
 }
 
 /// Build a frame line (via `make_payload`) and send it, but only if `feature` is
@@ -133,29 +293,40 @@ pub fn emit<F>(feature: Feature, category: &str, make_payload: F)
 where
     F: FnOnce() -> Value,
 {
-    emit_at(feature, category, frame::now_ms(), make_payload);
+    emit_at(
+        feature,
+        category,
+        frame::now_ms(),
+        Instant::now(),
+        make_payload,
+    );
 }
 
-/// Like [`emit`] but with an explicit timestamp — used by deferred query frames
-/// (emitted at fetch/RSHUTDOWN time but stamped with the original execute time so
-/// GUI ordering is preserved).
-pub fn emit_at<F>(feature: Feature, category: &str, ts: u64, make_payload: F)
+/// Like [`emit`] but with an explicit timestamp and event start — used by
+/// deferred query frames (emitted at fetch/RSHUTDOWN time but stamped with the
+/// original execute time so GUI ordering is preserved) and by `http` (emitted
+/// at the end of the transfer). `event_start` drives the trace-mode `t_us`.
+pub fn emit_at<F>(feature: Feature, category: &str, ts: u64, event_start: Instant, make_payload: F)
 where
     F: FnOnce() -> Value,
 {
     CTX.with(|c| {
         let mut guard = c.borrow_mut();
         let Some(ctx) = guard.as_mut() else { return };
-        if !ctx.state.features.allows(feature) {
+        if !ctx.features.allows(feature) {
             return;
         }
         let payload = make_payload();
-        let line = frame::build_line(category, ts, &ctx.site, &ctx.request_id, payload);
-        ctx.conn.send(ctx.state.port, &line);
+        let line = ctx.build(category, ts, event_start, payload);
+        ctx.send(&line);
     });
 }
 
 /// Assemble and send the `request` summary frame.
+///
+/// Legacy: only when `features.requests`, payload unchanged. Trace mode:
+/// always, as the request's last frame, with the protocol-2 additions, and sent
+/// via [`Conn::send_final`] so it survives an earlier dead connection.
 fn emit_request_summary() {
     use ext_php_rs::types::Zval;
     use ext_php_rs::zend::{ProcessGlobals, SapiGlobals};
@@ -163,7 +334,7 @@ fn emit_request_summary() {
     CTX.with(|c| {
         let mut guard = c.borrow_mut();
         let Some(ctx) = guard.as_mut() else { return };
-        if !ctx.state.features.allows(Feature::Requests) {
+        if ctx.trace.is_none() && !ctx.features.allows(Feature::Requests) {
             return;
         }
 
@@ -200,21 +371,64 @@ fn emit_request_summary() {
         let status = sapi.sapi_headers().http_response_code;
         drop(sapi);
 
-        let duration_ms = ctx.started.elapsed().as_secs_f64() * 1000.0;
-        let payload = serde_json::json!({
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(ctx.started);
+        let duration_ms = elapsed.as_secs_f64() * 1000.0;
+        let mut payload = serde_json::json!({
             "method": method,
             "uri": uri,
             "status": status,
             "duration_ms": duration_ms,
             "ip": ip,
         });
-        let line = frame::build_line(
-            "request",
-            frame::now_ms(),
-            &ctx.site,
-            &ctx.request_id,
-            payload,
-        );
-        ctx.conn.send(ctx.state.port, &line);
+
+        let Some(trace) = ctx.trace.as_ref() else {
+            // Legacy: exactly the protocol-1 frame.
+            let line = frame::build_line(
+                "request",
+                frame::now_ms(),
+                &ctx.site,
+                &ctx.request_id,
+                payload,
+            );
+            ctx.conn.send(ctx.port, &line);
+            return;
+        };
+
+        // The summary is the last frame: its seq is the total frame count.
+        let frames = trace.seq + 1;
+        if let Value::Object(map) = &mut payload {
+            map.insert("start_us".into(), trace.start_us.into());
+            map.insert("duration_us".into(), micros(elapsed).into());
+            map.insert("worker_pid".into(), std::process::id().into());
+            map.insert("worker_requests".into(), trace.worker_requests.into());
+            map.insert(
+                "route".into(),
+                serde_json::to_value(&trace.route).unwrap_or(Value::Null),
+            );
+            map.insert("frames".into(), frames.into());
+            map.insert("frames_unsent".into(), trace.unsent.into());
+        }
+        let line = ctx.build("request", frame::now_ms(), now, payload);
+        ctx.conn.send_final(ctx.port, &line);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_worker_request;
+
+    #[test]
+    fn worker_counter_increments_and_resets_on_fork() {
+        // Simulate a counter inherited from a parent process (e.g. preload).
+        super::COUNTER_PID.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        super::WORKER_REQUESTS.store(41, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            count_worker_request(),
+            1,
+            "pid change must reset (cold start)"
+        );
+        assert_eq!(count_worker_request(), 2);
+        assert_eq!(count_worker_request(), 3);
+    }
 }
