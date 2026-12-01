@@ -10,6 +10,14 @@
 //! `vendor/`. Note: `job` events fire inside the queue worker during execution,
 //! so their `file:line` is typically empty / not the dispatch site.
 //!
+//! `Illuminate\Routing\Events\RouteMatched` emits no frame: in trace mode it
+//! records the matched route (`uri` template, `name`, `action`) for the
+//! request summary. Two more dispatches record Laravel lifecycle milestones
+//! for the summary's `lifecycle`: the string event
+//! `bootstrapped: Illuminate\Foundation\Bootstrap\BootProviders` (`booted_us`)
+//! and the `Illuminate\Foundation\Http\Events\RequestHandled` object
+//! (`handled_us`). Neither reads a property or calls PHP.
+//!
 //! Property extraction is best-effort and bounded: a missing/odd property yields
 //! an empty value rather than an error, so non-standard Laravel versions degrade
 //! gracefully.
@@ -20,7 +28,7 @@ use serde_json::Value;
 
 use crate::frame::{truncate, FIELD_CAP};
 use crate::render::render;
-use crate::request::{self, Feature};
+use crate::request::{self, Feature, Milestone};
 use crate::zend_util::{arg, caller_location};
 use ext_php_rs::convert::FromZval;
 use ext_php_rs::flags::DataType;
@@ -33,17 +41,47 @@ pub fn on_dispatch(ex: &ExecuteData) {
         return;
     };
     let z = z.dereference();
-    let (file, line) = caller_location(ex);
 
     if let Some(obj) = z.object() {
         let Ok(class) = obj.get_class_name() else {
             return;
         };
+        if class == ROUTE_MATCHED {
+            capture_route(obj);
+            return;
+        }
+        if class == REQUEST_HANDLED {
+            request::mark(Milestone::Handled);
+            return;
+        }
+        // In trace mode the observer gate is open for RouteMatched alone; skip
+        // the stack walk unless an event-backed category is actually on.
+        if !(request::active(Feature::Jobs)
+            || request::active(Feature::Cache)
+            || request::active(Feature::Logs))
+        {
+            return;
+        }
+        let (file, line) = caller_location(ex);
         dispatch_object(class.as_str(), obj, file, line);
     } else if let Some(name) = z.str() {
+        if name == BOOTED {
+            request::mark(Milestone::Booted);
+            return;
+        }
+        if !request::active(Feature::Views) {
+            return;
+        }
+        let (file, line) = caller_location(ex);
         dispatch_string(name, file, line);
     }
 }
+
+const ROUTE_MATCHED: &str = "Illuminate\\Routing\\Events\\RouteMatched";
+/// Dispatched by `Application::bootstrapWith` after the last HTTP bootstrapper.
+const BOOTED: &str = "bootstrapped: Illuminate\\Foundation\\Bootstrap\\BootProviders";
+/// Dispatched by `Http\Kernel::handle` once the response is built.
+const REQUEST_HANDLED: &str = "Illuminate\\Foundation\\Http\\Events\\RequestHandled";
 
 fn dispatch_object(class: &str, obj: &ZendObject, file: Option<String>, line: u32) {
     match class {
@@ -59,6 +97,59 @@ fn dispatch_object(class: &str, obj: &ZendObject, file: Option<String>, line: u3
         "Illuminate\\Log\\Events\\MessageLogged" => emit_log(obj, file, line),
 
         _ => {}
+    }
+}
+
+/// Record `RouteMatched::$route` for the trace-mode summary.
+///
+/// Reads the `Illuminate\Routing\Route` **public properties** that back
+/// `uri()`, `getName()` and `getActionName()` (`$uri`, `$action['as']`,
+/// `$action['controller'] ?? 'Closure'`) instead of calling those methods, so no
+/// PHP code runs from inside the observer and nothing can throw into the app.
+fn capture_route(event: &ZendObject) {
+    if !request::wants_route() {
+        return;
+    }
+    // An unreadable route records nothing (keeping any earlier good match)
+    // rather than a bogus `{uri: "", action: "Closure"}`.
+    if let Some(route) = route_info(event) {
+        request::set_route(route);
+    }
+}
+
+/// `None` unless the `route` object, a non-empty `uri` and the `action` array
+/// were all readable — so `"Closure"` is only reported for a real closure route.
+fn route_info(event: &ZendObject) -> Option<request::RouteInfo> {
+    let route = event.get_property::<&ZendObject>("route").ok()?;
+    let uri = prop_str(route, "uri").map(|u| truncate(&u, 2048))?;
+    // Owned copy (see the `context` note in `emit_log`); values that are not
+    // strings (closures, middleware arrays) become `None` instead of failing.
+    let action = route
+        .get_property::<HashMap<String, OptStr>>("action")
+        .ok()?;
+    let get = |k: &str| {
+        action
+            .get(k)
+            .and_then(|v| v.0.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate(s, 1024))
+    };
+    Some(request::RouteInfo {
+        uri,
+        name: get("as"),
+        action: get("controller").unwrap_or_else(|| "Closure".to_owned()),
+    })
+}
+
+/// A zval copied out as an owned string if it is one, else `None`. Infallible,
+/// so a non-string entry can't abort a whole map conversion.
+struct OptStr(Option<String>);
+
+impl FromZval<'_> for OptStr {
+    const TYPE: DataType = DataType::Mixed;
+
+    fn from_zval(zval: &Zval) -> Option<Self> {
+        Some(Self(zval.str().map(str::to_owned)))
     }
 }
 

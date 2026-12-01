@@ -47,6 +47,7 @@ function definition) plus RINIT/RSHUTDOWN hooks. It observes:
 | `job` / `view` / `cache` / `log` | `Illuminate\Events\Dispatcher::dispatch` (event class → category) |
 | `request`| assembled at RSHUTDOWN: `uri`/`method`/`ip` from `$_SERVER` (Yerd's proxy sets the real `REQUEST_URI` incl. query string), `status` from SAPI globals |
 | `http`   | `curl_exec` (also covers Guzzle / PSR-18 clients that use the curl handler); reads `curl_getinfo` for url/status/time |
+| `request` `lifecycle` (trace mode) | `Illuminate\Routing\Route::run` (begin: `controller_us`), plus the `Dispatcher::dispatch` events `bootstrapped: Illuminate\Foundation\Bootstrap\BootProviders` (`booted_us`) and `Illuminate\Foundation\Http\Events\RequestHandled` (`handled_us`) |
 
 Every observer body runs behind a panic firewall; all telemetry is best-effort and must
 never break the user's application.
@@ -58,9 +59,66 @@ from a normal extension's MINIT). It is therefore loaded with **`-d extension=<p
 not `-d zend_extension=<path>`. Yerd must wire `extension=`.
 
 The rest of the contract is unchanged: NDJSON loopback transport, the frame schema, the
-`yerd_dump.state_path` INI directive, `state.json`, and the
+`yerd_dump.state_path` INI directive, `state.json` (legacy mode), the
+`yerd_dump.protocol` directive and `YERD_TRACE_*` params (trace mode, below), and the
 `yerd-dump-<minor>-<os>-<arch>.{so,dll}` artifact naming (`.so` on Linux/macOS, `.dll` on
 Windows — loaded the same way, `extension=<path>`).
+
+### Protocol 2: trace mode (Yerd Insights)
+
+A second INI directive selects how requests are captured:
+
+| Directive | Scope | Default | Set by |
+|-----------|-------|---------|--------|
+| `yerd_dump.protocol` | `PHP_INI_SYSTEM` | `1` | new Yerd: `php-fpm -d yerd_dump.protocol=2` |
+
+- **`1` / unset (legacy, what older Yerd runs):** unchanged, byte for byte.
+  `state.json` is read every RINIT and its `enabled`/`port`/`features` are honoured. Any
+  value that isn't an integer `>= 1` falls back to `1`.
+- **`>= 2` (trace mode):** `state.json` is **never read**. At RINIT the extension looks
+  up the FastCGI param `YERD_TRACE_ID` through the SAPI's `getenv` hook. Under FPM that is
+  one hash lookup with no allocation. If the param is absent, the request costs nothing
+  more: no context, no socket, no frames. A tagged request is armed from the params Yerd's
+  proxy sets:
+
+  | Param | Meaning |
+  |-------|---------|
+  | `YERD_TRACE_ID` | used **verbatim** as every frame's `request_id` |
+  | `YERD_TRACE_PORT` | dump-server loopback port (`1..=65535`; invalid → request not captured) |
+  | `YERD_TRACE_SITE` | every frame's `site` (falls back to the `HTTP_HOST`/`SERVER_NAME` params) |
+  | `YERD_TRACE_FEATURES` | comma-separated categories to emit (unknown names ignored, empty = none) |
+
+  SAPIs without a `getenv` hook, such as the CLI, never see these params, so they are never
+  traced in trace mode.
+
+Trace-mode frames add `v` (always `2`), `seq` and `t_us` to the envelope:
+`{category, ts, site, request_id, payload, v, seq, t_us}`.
+
+- `seq` starts at 1 and is assigned when a frame is built, whether or not the write
+  succeeds.
+- `t_us` is µs from RINIT to the **start** of the event. For a query that is the execute
+  start, even though the frame is emitted at fetch time.
+
+The `request` summary is **always** emitted in trace mode, as the last frame, whatever the
+features say. It adds these keys to `method, uri, status, duration_ms, ip`:
+
+| Key | Meaning |
+|-----|---------|
+| `start_us` | wall-clock epoch µs at RINIT |
+| `duration_us` | µs from RINIT to building the summary |
+| `worker_pid` | the FPM worker's pid |
+| `worker_requests` | requests this worker process has served, every request in either mode, including this one; `1` = cold start |
+| `route` | `{uri, name, action}` from Laravel's `RouteMatched` (e.g. `orders/{order}`, `orders.show`, `App\…\OrderController@show` or `Closure`), else `null` |
+| `frames` | equals the summary's own `seq`: frames built, including the summary |
+| `frames_unsent` | earlier frames whose write failed (the summary can't count itself) |
+| `lifecycle` | Laravel lifecycle milestones, µs since RINIT on the same clock as `t_us`: `booted_us` (providers booted, first-wins), `controller_us` (`Route::run` entered, first-wins), `handled_us` (`RequestHandled` dispatched, last-wins). Each key is omitted unless it fired; the object is omitted when none did |
+
+`route` is read from the `Illuminate\Routing\Route` public properties behind `uri()`,
+`getName()` and `getActionName()`, so no PHP code runs from the observer.
+
+If the request's connection has died (for example `WouldBlock` on a slow reader), the
+summary gets **one** fresh connect attempt, bounded by the same 50 ms timeout. No new
+categories were added, and existing payload keys are unchanged.
 
 ### New `http` category (needs the Yerd side too)
 
@@ -120,6 +178,9 @@ cargo test --all
 # End-to-end smoke (loads the .so into PHP, asserts frames on a sink)
 cp target/debug/libyerd_dump.{so,dylib} /tmp/yerd_dump.so 2>/dev/null
 EXT_SO=/tmp/yerd_dump.so PHP=$(which php) bash tests/integration/smoke.sh
+
+# Trace mode (protocol 2) end to end: drives a real php-fpm over FastCGI
+EXT_SO=/tmp/yerd_dump.so PHP_FPM=$(which php-fpm) python3 tests/integration/trace_smoke.py
 ```
 
 ### Manual one-shot

@@ -21,16 +21,17 @@ use ext_php_rs::prelude::*;
 
 /// MINIT (module startup), chained ahead of ext-php-rs's own startup by the
 /// `#[php(startup = ...)]` attribute. Registers the INI directive and caches the
-/// resolved `state.json` path (PHP_INI_SYSTEM is immutable after startup).
+/// resolved `state.json` path and protocol (PHP_INI_SYSTEM is immutable after startup).
 pub fn minit(_ty: i32, mod_num: i32) -> i32 {
     panic::guard(|| {
         config::register_ini(mod_num);
-        config::cache_state_path();
+        config::cache_ini();
     });
     0
 }
 
-/// RINIT: arm per-request state (reads `state.json`); cheap no-op when disabled.
+/// RINIT: arm per-request state — legacy reads `state.json`; trace mode looks up
+/// `YERD_TRACE_ID` only. Cheap no-op when disabled / untagged.
 extern "C" fn rinit(_ty: i32, _mod_num: i32) -> i32 {
     panic::guard(|| {
         observers::queries::reset();
