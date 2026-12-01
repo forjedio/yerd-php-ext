@@ -14,7 +14,10 @@
     event), and use `YERD_TRACE_ID` verbatim as `request_id`.
   - The `request` summary is always the last frame. It adds `start_us`, `duration_us`,
     `worker_pid`, `worker_requests` (`1` = cold start), `route` (Laravel `RouteMatched`
-    `{uri, name, action}` or `null`), `frames` and `frames_unsent`.
+    `{uri, name, action}` or `null`), `frames` and `frames_unsent`, plus an optional
+    `lifecycle` object of Laravel milestones (`booted_us`, `controller_us`, `handled_us`,
+    µs since RINIT), omitted when none fired. This adds one observed symbol,
+    `Illuminate\Routing\Route::run`.
   - If the connection has died, the summary gets one fresh connect attempt (50 ms timeout).
 - `tests/integration/trace_smoke.py`: an end-to-end trace-mode test against a real php-fpm
   over FastCGI, which also runs in CI.

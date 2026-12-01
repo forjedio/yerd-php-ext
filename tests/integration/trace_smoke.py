@@ -7,7 +7,8 @@ FastCGI (no web server) with a tiny built-in client. It checks:
 * trace mode, untagged request: no frames, no connection (state.json is
   "enabled" and points at the sink, so a state.json read would show up);
 * tagged requests: request_id/site from params, feature filtering, summary
-  always last, seq 1..frames, t_us bounds, route capture, worker_requests;
+  always last, seq 1..frames, t_us bounds, route capture, worker_requests,
+  Laravel lifecycle milestones;
 * summary delivery after the connection dies (one fresh connect);
 * legacy mode (no protocol directive) under FPM ignores the params.
 
@@ -264,6 +265,7 @@ def run_trace_tests(sink):
           f"summary keys: {p}")
     check(p["route"] == {"uri": "orders/{order}", "name": "orders.show",
                          "action": "App\\Http\\Controllers\\OrderController@show"}, f"route: {p['route']}")
+    check("lifecycle" not in p, f"RouteMatched alone must not send lifecycle: {p}")
     by_seq = sorted(frames, key=lambda f: f["seq"])
     check(all(0 <= f["t_us"] <= summ["t_us"] for f in frames), "t_us out of bounds")
     events = [f["t_us"] for f in by_seq if f["category"] != "query"]
@@ -293,6 +295,7 @@ def run_trace_tests(sink):
     check(frames[0]["seq"] == 1 and p["frames"] == 1, f"summary seq: {frames[0]}")
     check(p["worker_requests"] == 3, f"worker_requests should be 3: {p}")
     check(p["route"] is None, f"no RouteMatched => route null: {p}")
+    check("lifecycle" not in p, f"non-Laravel request must not send lifecycle: {p}")
 
     # 4. Closure route.
     print("==> closure route")
@@ -344,6 +347,22 @@ def run_trace_tests(sink):
     check(fcgi_get(FPM_PORT, "case=noroute", params).strip().endswith("ok"), "fixture failed")
     check(time.time() - t0 < 1.0, "dead port blocked the request")
 
+    # 7. Laravel lifecycle milestones: first-wins booted/controller, last-wins handled.
+    print("==> lifecycle milestones")
+    rid, params = tag(10, "")
+    check(fcgi_get(FPM_PORT, "case=lifecycle", params).strip().endswith("ok"), "fixture failed")
+    summ = summary_of(sink.wait_summary(rid))
+    p = summ["payload"]
+    lc = p.get("lifecycle")
+    check(isinstance(lc, dict) and set(lc) == {"booted_us", "controller_us", "handled_us"},
+          f"lifecycle keys: {lc}")
+    check(0 <= lc["booted_us"] <= lc["controller_us"] <= lc["handled_us"] <= summ["t_us"],
+          f"lifecycle order: {lc}, summary t_us {summ['t_us']}")
+    check(lc["handled_us"] - lc["controller_us"] >= 40000,
+          f"first-wins controller / last-wins handled: {lc}")
+    check(p["route"] == {"uri": "orders/{order}", "name": "orders.show",
+                         "action": "App\\Http\\Controllers\\OrderController@show"}, f"route: {p['route']}")
+
 
 def run_legacy_tests(sink):
     print("==> legacy mode under FPM ignores YERD_TRACE_* params")
@@ -360,6 +379,7 @@ def run_legacy_tests(sink):
     summ = next(f for f in frames if f["category"] == "request")
     check(sorted(summ["payload"]) == ["duration_ms", "ip", "method", "status", "uri"],
           f"legacy summary payload: {summ['payload']}")
+    check("lifecycle" not in summ["payload"], "legacy summary must not carry lifecycle")
 
 
 if __name__ == "__main__":

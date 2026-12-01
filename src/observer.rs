@@ -6,7 +6,7 @@
 
 use crate::observers::{dumps, events, http, queries};
 use crate::panic::guard;
-use crate::request::{self, Feature};
+use crate::request::{self, Feature, Milestone};
 use crate::zend_util::fn_identity;
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::Zval;
@@ -20,6 +20,8 @@ enum Sym {
     Dispatch,
     /// Outgoing HTTP via `curl_exec` (handled in `end`).
     Http,
+    /// Laravel `Route::run` (the controller milestone, `begin` only).
+    RouteRun,
 }
 
 /// Classify a `(class, function)` pair into an observed symbol, by identity only.
@@ -31,6 +33,10 @@ enum Sym {
 /// observer's `begin` fires, leaving the original slots `UNDEF` — so observing
 /// them directly cannot read the dumped value. `dd()` funnels through
 /// `VarDumper::dump` too, so it is still captured (in `begin`, before its `exit`).
+///
+/// `Route::run` matches on the **declaring** class (the engine reports the
+/// method's scope), so a `Route` subclass that does not override `run` still
+/// matches.
 fn classify(class: Option<&str>, func: Option<&str>) -> Option<Sym> {
     match (class, func?) {
         (Some("Symfony\\Component\\VarDumper\\VarDumper"), "dump") => Some(Sym::Dump),
@@ -42,6 +48,7 @@ fn classify(class: Option<&str>, func: Option<&str>) -> Option<Sym> {
         }
         (Some("PDOStatement"), "fetchAll") => Some(Sym::Query(queries::QueryKind::FetchAll)),
         (Some("Illuminate\\Events\\Dispatcher"), "dispatch") => Some(Sym::Dispatch),
+        (Some("Illuminate\\Routing\\Route"), "run") => Some(Sym::RouteRun),
         (None, "curl_exec") => Some(Sym::Http),
         _ => None,
     }
@@ -99,6 +106,7 @@ impl FcallObserver for YerdObserver {
                         events::on_dispatch(ex);
                     }
                 }
+                Sym::RouteRun => request::mark(Milestone::Controller),
                 // HTTP needs the response; handled in `end`.
                 Sym::Http => {}
             }
@@ -147,6 +155,10 @@ mod tests {
             Some(Sym::Dispatch)
         ));
         assert!(matches!(classify(None, Some("curl_exec")), Some(Sym::Http)));
+        assert!(matches!(
+            classify(Some("Illuminate\\Routing\\Route"), Some("run")),
+            Some(Sym::RouteRun)
+        ));
     }
 
     #[test]
@@ -154,5 +166,7 @@ mod tests {
         assert!(classify(None, Some("array_map")).is_none());
         assert!(classify(Some("PDO"), Some("beginTransaction")).is_none());
         assert!(classify(None, None).is_none());
+        assert!(classify(Some("Illuminate\\Routing\\Route"), Some("uri")).is_none());
+        assert!(classify(Some("App\\Route"), Some("run")).is_none());
     }
 }

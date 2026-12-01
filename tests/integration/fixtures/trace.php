@@ -7,6 +7,8 @@
 //   badroute a good RouteMatched, then one with an unreadable action
 //   noroute  one dump, no RouteMatched
 //   drop     one dump, a pause (the test sink hangs up), then more dumps
+//   lifecycle Laravel lifecycle milestones (BootProviders, Route::run twice,
+//            RequestHandled twice) around a RouteMatched
 
 namespace Symfony\Component\VarDumper {
     class VarDumper
@@ -38,6 +40,8 @@ namespace Illuminate\Routing {
 
         // Laravel's Route has a __get for parameters; it must not be consulted.
         public function __get($key) { throw new \RuntimeException("__get($key)"); }
+
+        public function run() { return null; }
     }
 }
 
@@ -55,6 +59,10 @@ namespace Illuminate\Routing\Events {
     }
 }
 
+namespace Illuminate\Foundation\Http\Events {
+    class RequestHandled {}
+}
+
 namespace Illuminate\Cache\Events {
     class CacheHit { public $key = 'user:1'; public $storeName = 'redis'; }
 }
@@ -70,6 +78,7 @@ namespace Illuminate\Log\Events {
 
 namespace {
     use Illuminate\Events\Dispatcher;
+    use Illuminate\Foundation\Http\Events\RequestHandled;
     use Illuminate\Routing\Events\RouteMatched;
     use Illuminate\Routing\Route;
     use Symfony\Component\VarDumper\VarDumper;
@@ -127,6 +136,25 @@ namespace {
                 VarDumper::dump("after hangup $i");
                 usleep(50000);
             }
+            break;
+
+        case 'lifecycle':
+            // The non-matching strings must not mark Booted; the second run()
+            // and RequestHandled check first-wins and last-wins respectively.
+            $d->dispatch('bootstrapping: Illuminate\Foundation\Bootstrap\BootProviders');
+            $d->dispatch('bootstrapped: Illuminate\Foundation\Bootstrap\LoadConfiguration');
+            $d->dispatch('bootstrapped: Illuminate\Foundation\Bootstrap\BootProviders');
+            $route = new Route('orders/{order}', [
+                'controller' => 'App\Http\Controllers\OrderController@show',
+                'as' => 'orders.show',
+            ]);
+            $d->dispatch(new RouteMatched($route));
+            $route->run();
+            usleep(20000);
+            $route->run();
+            $d->dispatch(new RequestHandled());
+            usleep(20000);
+            $d->dispatch(new RequestHandled());
             break;
     }
 

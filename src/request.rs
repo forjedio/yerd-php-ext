@@ -57,6 +57,53 @@ struct TraceCtx {
     worker_requests: u64,
     /// `RouteMatched` route, if one fired this request.
     route: Option<RouteInfo>,
+    /// Laravel lifecycle milestones recorded this request.
+    lifecycle: Lifecycle,
+}
+
+/// A Laravel lifecycle point recorded in trace mode.
+#[derive(Clone, Copy)]
+pub enum Milestone {
+    /// `bootstrapped: ...BootProviders` dispatched (providers booted).
+    Booted,
+    /// `Illuminate\Routing\Route::run` entered (controller start).
+    Controller,
+    /// `RequestHandled` dispatched (response built).
+    Handled,
+}
+
+/// Lifecycle milestones (`lifecycle` in the trace-mode summary), each in µs
+/// since RINIT on the same clock as frame `t_us`. Unset keys are omitted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+struct Lifecycle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    booted_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controller_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handled_us: Option<u64>,
+}
+
+impl Lifecycle {
+    /// Record `m` at `t_us`. `Booted` and `Controller` keep the first value (a
+    /// nested sub-request or a second app cannot move them); `Handled` keeps
+    /// the last (the outer response is built after any nested one).
+    fn record(&mut self, m: Milestone, t_us: u64) {
+        match m {
+            Milestone::Booted => {
+                self.booted_us.get_or_insert(t_us);
+            }
+            Milestone::Controller => {
+                self.controller_us.get_or_insert(t_us);
+            }
+            Milestone::Handled => self.handled_us = Some(t_us),
+        }
+    }
+
+    /// Whether no milestone fired (the summary then omits `lifecycle`).
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The matched Laravel route (`route` in the trace-mode summary).
@@ -240,6 +287,7 @@ pub fn on_rinit() {
                     unsent: 0,
                     route: None,
                     worker_requests,
+                    lifecycle: Lifecycle::default(),
                 }),
             },
         }
@@ -277,6 +325,19 @@ pub fn set_route(route: RouteInfo) {
     CTX.with(|c| {
         if let Some(t) = c.borrow_mut().as_mut().and_then(|ctx| ctx.trace.as_mut()) {
             t.route = Some(route);
+        }
+    });
+}
+
+/// Record a lifecycle milestone at "now" (µs since RINIT). A no-op outside
+/// trace mode, so legacy and untagged requests are unaffected.
+pub fn mark(m: Milestone) {
+    CTX.with(|c| {
+        if let Some(ctx) = c.borrow_mut().as_mut() {
+            let t_us = micros(Instant::now().saturating_duration_since(ctx.started));
+            if let Some(t) = ctx.trace.as_mut() {
+                t.lifecycle.record(m, t_us);
+            }
         }
     });
 }
@@ -408,6 +469,12 @@ fn emit_request_summary() {
             );
             map.insert("frames".into(), frames.into());
             map.insert("frames_unsent".into(), trace.unsent.into());
+            if !trace.lifecycle.is_empty() {
+                map.insert(
+                    "lifecycle".into(),
+                    serde_json::to_value(trace.lifecycle).unwrap_or(Value::Null),
+                );
+            }
         }
         let line = ctx.build("request", frame::now_ms(), now, payload);
         ctx.conn.send_final(ctx.port, &line);
@@ -416,7 +483,7 @@ fn emit_request_summary() {
 
 #[cfg(test)]
 mod tests {
-    use super::count_worker_request;
+    use super::{count_worker_request, Lifecycle, Milestone};
 
     #[test]
     fn worker_counter_increments_and_resets_on_fork() {
@@ -430,5 +497,71 @@ mod tests {
         );
         assert_eq!(count_worker_request(), 2);
         assert_eq!(count_worker_request(), 3);
+    }
+
+    #[test]
+    fn lifecycle_first_and_last_wins() {
+        let cases: &[(&[(Milestone, u64)], Lifecycle)] = &[
+            (&[], Lifecycle::default()),
+            (
+                &[(Milestone::Booted, 5), (Milestone::Booted, 9)],
+                Lifecycle {
+                    booted_us: Some(5),
+                    ..Lifecycle::default()
+                },
+            ),
+            (
+                &[(Milestone::Controller, 10), (Milestone::Controller, 20)],
+                Lifecycle {
+                    controller_us: Some(10),
+                    ..Lifecycle::default()
+                },
+            ),
+            (
+                &[(Milestone::Handled, 30), (Milestone::Handled, 40)],
+                Lifecycle {
+                    handled_us: Some(40),
+                    ..Lifecycle::default()
+                },
+            ),
+            (
+                &[
+                    (Milestone::Booted, 1),
+                    (Milestone::Controller, 2),
+                    (Milestone::Handled, 3),
+                    (Milestone::Controller, 4),
+                    (Milestone::Handled, 5),
+                ],
+                Lifecycle {
+                    booted_us: Some(1),
+                    controller_us: Some(2),
+                    handled_us: Some(5),
+                },
+            ),
+        ];
+        for (marks, expected) in cases {
+            let mut l = Lifecycle::default();
+            for (m, t) in *marks {
+                l.record(*m, *t);
+            }
+            assert_eq!(l, *expected);
+        }
+    }
+
+    #[test]
+    fn lifecycle_serializes_only_set_keys() {
+        let empty = Lifecycle::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_value(empty).unwrap(), serde_json::json!({}));
+        let partial = Lifecycle {
+            booted_us: Some(5),
+            handled_us: Some(9),
+            ..Lifecycle::default()
+        };
+        assert!(!partial.is_empty());
+        assert_eq!(
+            serde_json::to_value(partial).unwrap(),
+            serde_json::json!({"booted_us": 5, "handled_us": 9})
+        );
     }
 }

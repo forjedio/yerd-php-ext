@@ -47,6 +47,7 @@ function definition) plus RINIT/RSHUTDOWN hooks. It observes:
 | `job` / `view` / `cache` / `log` | `Illuminate\Events\Dispatcher::dispatch` (event class → category) |
 | `request`| assembled at RSHUTDOWN: `uri`/`method`/`ip` from `$_SERVER` (Yerd's proxy sets the real `REQUEST_URI` incl. query string), `status` from SAPI globals |
 | `http`   | `curl_exec` (also covers Guzzle / PSR-18 clients that use the curl handler); reads `curl_getinfo` for url/status/time |
+| `request` `lifecycle` (trace mode) | `Illuminate\Routing\Route::run` (begin: `controller_us`), plus the `Dispatcher::dispatch` events `bootstrapped: Illuminate\Foundation\Bootstrap\BootProviders` (`booted_us`) and `Illuminate\Foundation\Http\Events\RequestHandled` (`handled_us`) |
 
 Every observer body runs behind a panic firewall; all telemetry is best-effort and must
 never break the user's application.
@@ -110,6 +111,7 @@ features say. It adds these keys to `method, uri, status, duration_ms, ip`:
 | `route` | `{uri, name, action}` from Laravel's `RouteMatched` (e.g. `orders/{order}`, `orders.show`, `App\…\OrderController@show` or `Closure`), else `null` |
 | `frames` | equals the summary's own `seq`: frames built, including the summary |
 | `frames_unsent` | earlier frames whose write failed (the summary can't count itself) |
+| `lifecycle` | Laravel lifecycle milestones, µs since RINIT on the same clock as `t_us`: `booted_us` (providers booted, first-wins), `controller_us` (`Route::run` entered, first-wins), `handled_us` (`RequestHandled` dispatched, last-wins). Each key is omitted unless it fired; the object is omitted when none did |
 
 `route` is read from the `Illuminate\Routing\Route` public properties behind `uri()`,
 `getName()` and `getActionName()`, so no PHP code runs from the observer.
